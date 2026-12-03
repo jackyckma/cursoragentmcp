@@ -46,24 +46,67 @@ export async function cursorRequest<T>(
   return response.data;
 }
 
+/**
+ * Pull a human-readable reason out of a Cursor API error body.
+ * Cursor v1 nests it: { "error": { "code": "...", "message": "..." } }.
+ * Falls back to other common shapes, then to the raw body (truncated).
+ */
+export function extractErrorDetail(body: unknown): string | undefined {
+  if (body == null) return undefined;
+  if (typeof body === "string") return body.slice(0, 1500) || undefined;
+  if (typeof body !== "object") return String(body);
+  const b = body as Record<string, any>;
+  const parts: string[] = [];
+  const err = b.error;
+  if (err && typeof err === "object") {
+    if (err.code) parts.push(String(err.code));
+    if (err.message) parts.push(String(err.message));
+  } else if (typeof err === "string") {
+    parts.push(err);
+  }
+  if (b.code && !parts.includes(String(b.code))) parts.push(String(b.code));
+  if (b.message && !parts.includes(String(b.message))) parts.push(String(b.message));
+  for (const key of ["errors", "issues", "details"]) {
+    const list = b[key] ?? (err && typeof err === "object" ? err[key] : undefined);
+    if (Array.isArray(list)) {
+      for (const item of list.slice(0, 10)) {
+        if (item && typeof item === "object") {
+          const path = Array.isArray(item.path) ? item.path.join(".") : item.path ?? item.field;
+          const msg = item.message ?? item.msg ?? JSON.stringify(item);
+          parts.push(path ? `${path}: ${msg}` : String(msg));
+        } else {
+          parts.push(String(item));
+        }
+      }
+    }
+  }
+  if (parts.length) return parts.join(" — ");
+  try {
+    return JSON.stringify(body).slice(0, 1500);
+  } catch {
+    return undefined;
+  }
+}
+
 /** Turn an API failure into a message the calling agent can act on. */
 export function handleCursorApiError(error: unknown): string {
   if (error instanceof AxiosError) {
     const status = error.response?.status;
-    const body = error.response?.data as
-      | { code?: string; message?: string }
-      | undefined;
-    const detail = body?.message || body?.code;
+    const detail = extractErrorDetail(error.response?.data);
+    const where = error.config?.method && error.config?.url
+      ? ` [${error.config.method.toUpperCase()} ${error.config.url}]`
+      : "";
+    const withDetail = (msg: string) => `${msg}${where}${detail ? ` Cursor said: ${detail}` : ""}`;
 
     switch (status) {
       case 400:
-        return `Error: Bad request${detail ? ` — ${detail}` : ""}. Check that repo URLs, model IDs, and other fields match what Cursor expects (use cursor_list_models / cursor_list_repositories to confirm valid values).`;
+        return withDetail("Error: Bad request. Check that repo URLs, model IDs, and other fields match what Cursor expects (use cursor_list_models / cursor_list_repositories to confirm valid values).");
       case 401:
-        return "Error: Authentication failed. The CURSOR_API_KEY is missing, invalid, or revoked — generate a fresh key from Cursor Dashboard -> API Keys.";
+        return withDetail("Error: Authentication failed. The CURSOR_API_KEY is missing, invalid, or revoked — generate a fresh key from Cursor Dashboard -> API Keys.");
       case 403:
-        return "Error: Permission denied. This API key doesn't have access to that agent, run, or repository.";
+        return withDetail("Error: Permission denied. This API key doesn't have access to that agent, run, or repository.");
       case 404:
-        return "Error: Not found. Double-check the agent or run ID — it may have been deleted, or belong to a different account.";
+        return withDetail("Error: Not found. Double-check the agent or run ID — it may have been deleted, or belong to a different account.");
       case 409:
         if (detail?.includes("agent_busy")) {
           return "Error: This agent already has an active run. Poll cursor_get_run until it reaches a terminal status (FINISHED, ERROR, CANCELLED, EXPIRED) before sending another follow-up, or cancel the current run first.";
@@ -74,14 +117,14 @@ export function handleCursorApiError(error: unknown): string {
         if (detail?.includes("run_not_cancellable")) {
           return "Error: This run is already in a terminal state (or was never active) and cannot be cancelled.";
         }
-        return `Error: Conflict${detail ? ` — ${detail}` : ""}.`;
+        return withDetail("Error: Conflict.");
       case 429:
-        return "Error: Rate limit exceeded. Cursor enforces especially strict limits on GET /v1/repositories (1/minute, 30/hour) — wait before retrying.";
+        return withDetail("Error: Rate limit exceeded. Cursor enforces especially strict limits on GET /v1/repositories (1/minute, 30/hour) — wait before retrying.");
       case 410:
-        return "Error: This resource has expired (for example, a run's SSE stream past its retention window). Fetch the run's current state with cursor_get_run instead.";
+        return withDetail("Error: This resource has expired (for example, a run's SSE stream past its retention window). Fetch the run's current state with cursor_get_run instead.");
       default:
         if (status) {
-          return `Error: Cursor API request failed with status ${status}${detail ? ` — ${detail}` : ""}.`;
+          return withDetail(`Error: Cursor API request failed with status ${status}.`);
         }
     }
     if (error.code === "ECONNABORTED") {
